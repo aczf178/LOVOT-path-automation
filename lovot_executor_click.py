@@ -5,7 +5,6 @@ import os
 import signal
 import sys
 import math
-import random
 import time
 from datetime import datetime
 from typing import Dict, Any, List, Tuple, Optional
@@ -41,8 +40,7 @@ MAP_ORIGIN     = [-6.70000009983778 - 25.5, -7.500000111758709 - 10.5]
 MAP_RESOLUTION = 0.05
 
 GOAL_REACHED_THRESHOLD = 1.0
-MAX_RETRY_COUNT        = 10
-RECOVERY_MOVE_DIST     = 0.5
+MAX_ATTEMPTS           = 1
 
 MAP_UPDATE_HZ = 10   # マップ描画の更新レート
 
@@ -53,7 +51,6 @@ MAP_UPDATE_HZ = 10   # マップ描画の更新レート
 _running      = True
 logger        = getLogger(__name__)
 tracker       = None
-last_turn_direction = 1.0
 _proxy_process: Optional[subprocess.Popen] = None
 _lovot_connected: Optional[asyncio.Event]  = None  # main()内で初期化
 
@@ -343,10 +340,6 @@ async def wait_for_lovot_connection(timeout: float = 10.0) -> bool:
         log("[CONNECTION CHECK] No state received. LOVOT may not be connected.")
         return False
 
-# ============================================================
-# リカバリー動作
-# ============================================================
-
 def check_goal_reached(tf_client: LtClientPlanner, goal_x: float, goal_y: float) -> Tuple[bool, float, float]:
     tf = tf_client.get_tf('omni_map', 'base')
     if not tf:
@@ -354,40 +347,12 @@ def check_goal_reached(tf_client: LtClientPlanner, goal_x: float, goal_y: float)
     cx, cy = tf.translation[0], tf.translation[1]
     return math.hypot(cx - goal_x, cy - goal_y) <= GOAL_REACHED_THRESHOLD, cx, cy
 
-async def perform_recovery_move(ws, cid_start: int, turn_angle: float, move_backward_first: bool = False) -> int:
-    global tracker
-    n = cid_start
-
-    if move_backward_first:
-        cid = f"r{n:03}"; n += 1
-        await ws.send(json.dumps({"command": "go_backward", "cid": cid, "dist": RECOVERY_MOVE_DIST}))
-        log(f"RECOVERY BACKWARD: cid={cid}")
-        fut = tracker.register(cid)
-        try:    await asyncio.wait_for(fut, timeout=10)
-        except asyncio.TimeoutError: log(f"RECOVERY BACKWARD TIMEOUT")
-
-    cid = f"r{n:03}"; n += 1
-    await ws.send(json.dumps({"command": "turn", "cid": cid, "angle": turn_angle}))
-    log(f"RECOVERY TURN: cid={cid}, angle={turn_angle:.1f} deg.")
-    fut = tracker.register(cid)
-    try:    await asyncio.wait_for(fut, timeout=10)
-    except asyncio.TimeoutError: log(f"RECOVERY TURN TIMEOUT")
-
-    cid = f"r{n:03}"; n += 1
-    await ws.send(json.dumps({"command": "go_forward", "cid": cid, "dist": RECOVERY_MOVE_DIST}))
-    log(f"RECOVERY MOVE: cid={cid}")
-    fut = tracker.register(cid)
-    try:    await asyncio.wait_for(fut, timeout=10)
-    except asyncio.TimeoutError: log(f"RECOVERY MOVE TIMEOUT")
-
-    return n
-
 # ============================================================
 # メイン
 # ============================================================
 
 async def main():
-    global tracker, last_turn_direction, _lovot_connected
+    global tracker, _lovot_connected
 
     _lovot_connected = asyncio.Event()
 
@@ -458,7 +423,6 @@ async def main():
             continue
 
         # ---- (4) 単一接続でミッション全体を実行 ----
-        last_turn_direction = 1.0
         mission_succeeded   = False
         command_url         = f"{PROXY_WS_URL}?device_id={DEVICE_ID}"
 
@@ -475,12 +439,12 @@ async def main():
                     recv_task.cancel()
                     with contextlib.suppress(Exception): await recv_task
                 else:
-                    for attempt in range(1, MAX_RETRY_COUNT + 1):
+                    for attempt in range(1, MAX_ATTEMPTS + 1):
 
                         if not _running:
                             break
 
-                        log(f"\n--- Attempt {attempt}/{MAX_RETRY_COUNT} ---")
+                        log(f"\n--- Attempt {attempt}/{MAX_ATTEMPTS} ---")
 
                         # A. A* プランナー (経路座標も取得)
                         log("Requesting command sequence from A* planner...")
@@ -494,17 +458,10 @@ async def main():
                                 _map_state["path"] = path_coords
 
                         if not COMMAND_SEQUENCE:
-                            log("Planner: Path not found. Initiating RANDOM RECOVERY.")
+                            log("Planner: No path found. Aborting mission without recovery movement.")
                             with _map_lock:
                                 _map_state["path"] = None
-                            random_dir = random.choice([-1.0, 1.0])
-                            await perform_recovery_move(
-                                ws, 200 + attempt * 10,
-                                90.0 * random_dir, move_backward_first=False
-                            )
-                            log("Waiting 5s before next attempt...")
-                            await asyncio.sleep(5)
-                            continue
+                            break
 
                         log(f"Planner returned {len(COMMAND_SEQUENCE)} commands. Executing...")
 
@@ -518,8 +475,6 @@ async def main():
                             command_name = cmd["command"]
                             value = cmd.get("dist") or cmd.get("angle")
                             log(f"SEND {idx}/{len(COMMAND_SEQUENCE)} cid={cid} cmd={command_name} val={value}")
-                            if command_name == "turn" and value is not None:
-                                last_turn_direction = 1.0 if value >= 0 else -1.0
                             try:
                                 resp = await asyncio.wait_for(fut, timeout=10)
                                 log(f"RESP cid={cid} {'OK' if resp.get('status')=='done' else 'ERROR'}")
@@ -538,17 +493,10 @@ async def main():
                                 _map_state["path"] = None
                             break
 
-                        # D. リカバリー
-                        if attempt < MAX_RETRY_COUNT:
-                            turn_angle = 90.0 * (-last_turn_direction)
-                            log(f"Goal NOT reached. HISTORY-BASED RECOVERY "
-                                f"(Turn {turn_angle:.1f} deg)...")
-                            await perform_recovery_move(
-                                ws, 200 + attempt * 10,
-                                turn_angle, move_backward_first=True
-                            )
-                            log(f"Waiting 5s before attempt {attempt + 1}...")
-                            await asyncio.sleep(5)
+                        log("Goal not reached. Aborting without recovery movement.")
+                        with _map_lock:
+                            _map_state["path"] = None
+                        break
 
                     recv_task.cancel()
                     with contextlib.suppress(Exception): await recv_task
@@ -562,10 +510,9 @@ async def main():
         if mission_succeeded:
             log("[MISSION END] Success.")
         else:
-            log(f"[MISSION END] FAILED after {MAX_RETRY_COUNT} attempts.")
+            log("[MISSION END] FAILED.")
 
-        stop_proxy()
-        log("Proxy stopped. Returning to standby.")
+        log("Returning to standby.")
 
     # ============================================================
     # 終了処理

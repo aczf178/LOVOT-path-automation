@@ -1,1 +1,13 @@
-python3 lovot_executor_click.py wss://DN1014TS46D4R7FI11C9.local:8888/?device_id=DL1002M1GIJ6FPWZ15K0 --insecure
+LOVOT executor quick start (Ubuntu/WSL)
+
+cd /mnt/d/Github/Tohoku/LOVOT-path-automation
+source ~/.venvs/lovot-path/bin/activate
+python lovot_executor_click.py 'wss://<LOVOT_IP>:8888/?device_id=<DEVICE_ID>' --insecure
+
+python lovot_executor_click.py 'wss://172.16.11.160:8888/?device_id=DL1002M1GIJ6FPWZ15K0' --insecure
+
+Replace the placeholders with the current reachable LOVOT IP and exact device
+ID. If WSL cannot resolve the LOVOT's .local hostname, use its IP address.
+The device ID must match DEVICE_ID in lovot_executor_click.py.
+
+See README.md for setup and GUIDANCE.md for safe operation and troubleshooting.

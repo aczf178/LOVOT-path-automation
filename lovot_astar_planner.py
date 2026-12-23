@@ -98,6 +98,9 @@ class AStarPathFinder:
     # 🌟 find_path関数はgoal_x, goal_yを引数として受け取る 🌟
     def find_path(self, start_x: float, start_y: float, goal_x: float, goal_y: float) -> Optional[List[Tuple[float, float]]]:
         start_grid = self.coord_to_grid(start_x, start_y); goal_grid = self.coord_to_grid(goal_x, goal_y)
+        if not self.is_valid(*start_grid):
+            logger.error(f"Planner: Start ({start_x:.2f}, {start_y:.2f}) is on an inflated obstacle.")
+            return None
         if not (0 <= goal_grid[1] < self.width and 0 <= goal_grid[0] < self.height): logger.error(f"Planner: Goal ({goal_x:.2f}, {goal_y:.2f}) is OUTSIDE the map boundary."); return None
         if self.occupancy_grid[goal_grid[0], goal_grid[1]] == 1: logger.error(f"Planner: Goal ({goal_x:.2f}, {goal_y:.2f}) is ON an inflated obstacle."); return None
         
@@ -224,7 +227,10 @@ def generate_command_list_with_path(
     # A* 生経路 (グリッド全点)
     path_coords = path_finder.find_path(current_x, current_y, goal_x, goal_y)
     if not path_coords:
-        logger.warning("Planner: No path found.")
+        logger.warning(
+            f"Planner: No path found from ({current_x:.2f}, {current_y:.2f}) "
+            f"to ({goal_x:.2f}, {goal_y:.2f})."
+        )
         return None, None
 
     # 間引きウェイポイント
